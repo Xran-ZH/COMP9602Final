@@ -1,0 +1,19 @@
+# Report sources, compiled report and LaTeX build files
+COMP9602_Project.*
+*.tex
+*.bib
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz
+*.toc
+*.pdf
+!gap.pdf
+
+# Python caches
+__pycache__/
+*.py[cod]

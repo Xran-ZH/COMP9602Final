@@ -1,5 +1,6 @@
 """Run the five-qubit reweighting experiments with NumPy and Matplotlib."""
 
+import csv
 from functools import partial
 from itertools import combinations
 from pathlib import Path
@@ -172,8 +173,86 @@ def plot_history(histories, bound, path):
     plt.close(fig)
 
 
+def write_csv(path, header, rows):
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(header.split())
+        writer.writerows(rows)
+
+
+def check_small_instance(path):
+    # Marginals of |a>|b> are diagonal, so four entries per pair suffice.
+    pairs = np.array([[0, 0], [1, 0], [2, 1], [3, 2], [3, 3]])
+    features = np.eye(4)[pairs.T] - 0.25
+    grams = features @ features.transpose(0, 2, 1)
+    p = np.array([2, 2, 3, 2, 2]) / 11
+    np.testing.assert_allclose((grams @ p) @ p, 1 / 44)
+    np.testing.assert_allclose(grams.mean(axis=0) @ p, np.ones(5) / 44)
+    rows = []
+    for method, run, tolerance in (("PSG-0.5", solve, 1e-3), ("IPM", interior_point, 1e-12)):
+        x, _, _ = run(grams)
+        value = ((grams @ x) @ x).max()
+        error = abs(value - 1 / 44)
+        if error > tolerance:
+            raise ArithmeticError(f"{method} missed the known optimum by {error}")
+        rows.append((method, 1 / 44, value, error))
+    write_csv(path, "method exact_F F absolute_error", rows)
+
+
+def plot_scaling(curves, path, tolerance):
+    """Each curve starts at update zero, the uniform distribution."""
+    fig, axes = plt.subplots(1, 2, figsize=(4.9, 2.7), sharey=True)
+    styles = [(16, "#005f92", "-"), (32, "#c44c15", "--"), (64, "#007758", "-.")]
+    for m, color, style in styles:
+        for ax, gaps in zip(axes, curves[m]):
+            ax.semilogy(np.arange(len(gaps)), gaps, color=color, ls=style,
+                        lw=1.4, label=f"$M={m}$")
+    axes[0].set_ylabel("Objective gap bound", fontsize=9)
+    for ax, title, limit, ticks in zip(axes, ("PSG", "Primal-dual Newton"),
+                                      (3000, 20), ([0, 1000, 2000, 3000], [0, 5, 10, 15, 20])):
+        ax.set_xlim(0, limit)
+        ax.set_xticks(ticks)
+        ax.set_ylim(1e-11, 1e-2)
+        ax.set_title(title, fontsize=9, pad=4)
+        ax.axhline(tolerance, color="#555555", ls=":", lw=1)
+        ax.tick_params(labelsize=8)
+        ax.grid(axis="y", alpha=0.15)
+        ax.set_xlabel("Updates", fontsize=9, labelpad=2)
+    axes[0].set_yticks([1e-2, 1e-5, 1e-8, 1e-11])
+    axes[0].legend(loc="lower right", fontsize=8, frameon=False)
+    fig.tight_layout(pad=0.4, w_pad=0.6)
+    fig.savefig(path,
+                metadata={"CreationDate": None})
+    plt.close(fig)
+
+
+def compare_objectives(grams, p, pair_rows, probability_rows):
+    """Solve the mean-error baseline on the same pool as the minimax IPM."""
+    m = len(p)
+    avg = grams.mean(axis=0, keepdims=True)
+    q, _, dual = interior_point(avg)
+    uniform = grams.mean(axis=(1, 2))
+    mean_errors = (grams @ q) @ q
+    max_errors = (grams @ p) @ p
+    if abs(mean_errors.mean() - lower_bound(avg, q, dual)) > 1e-9:
+        raise ArithmeticError("Mean-error solution failed its optimality check")
+    for a, (i, j) in enumerate(combinations(range(1, 6), 2)):
+        pair_rows.append((m, i, j, uniform[a], mean_errors[a], max_errors[a]))
+    for i, (mean_p, minimax_p) in enumerate(zip(q, p), start=1):
+        probability_rows.append((m, i, 1 / m, mean_p, minimax_p))
+    return (mean_errors.mean(), mean_errors.max(), max_errors.mean(), max_errors.max(),
+            100 * (1 - max_errors.max() / mean_errors.max()))
+
+
 def main():
-    output = Path(__file__).resolve().parent
+    # Keep the original measurements intact when reproducing the results.
+    output = Path(__file__).resolve().parent / "reproduced"
+    data = output / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    check_small_instance(data / "known_optimum.csv")
+    curves = {}
+    comparisons, pair_rows, probability_rows = [], [], []
+    tolerance = 1e-5
     states = candidate_states()
     save_states(states, output / "states.txt")
     pool = local_grams(states)
@@ -200,9 +279,19 @@ def main():
             histories[method] = history
             bounds[method] = lower_bound(grams, p, weights)
             objectives[method] = ((grams @ p) @ p).max()
+            if method == "IPM":
+                minimax_p = p.copy()
 
         # A lower bound applies to all runs on the same fixed set of states.
         shared_bound = max(bounds.values())
+        curves[m] = (histories["PSG-0.5"] - shared_bound, histories["IPM"] - shared_bound)
+        # First crossing is retrospective, using the best bound across all runs.
+        hits = []
+        for gaps in curves[m]:
+            indices = np.flatnonzero(gaps <= tolerance)
+            hits.append(int(indices[0]) if indices.size else None)
+        metrics = compare_objectives(grams, minimax_p, pair_rows, probability_rows)
+        comparisons.append((m, tolerance, *hits, *metrics))
         for method, history in histories.items():
             updates = len(history) - 1 if method == "IPM" else len(history)
             uniform, value = history[0], objectives[method]
@@ -217,9 +306,18 @@ def main():
             )
         if m == 32:
             plot_history(histories, shared_bound, output / "gap.pdf")
+    plot_scaling(curves, output / "scaling.pdf", tolerance)
+    write_csv(data / "comparison.csv",
+              "M tolerance PSG_updates IPM_updates mean_opt_mean mean_opt_max "
+              "minimax_mean minimax_max worst_reduction_pct", comparisons)
+    write_csv(data / "pair_errors.csv",
+              "M qubit_1 qubit_2 uniform mean_opt minimax", pair_rows)
+    write_csv(data / "probabilities.csv",
+              "M state uniform mean_opt minimax", probability_rows)
     report = "\n".join(lines) + "\n"
     (output / "results.txt").write_text(report, encoding="utf-8")
     print(report, end="")
+    print(f"Saved both figures and all numerical results to {output}")
 
 
 if __name__ == "__main__":
